@@ -34,7 +34,7 @@ PROFILE_DIR = Path("fb_profile")
 HEADLESS = False            # keep False at first so you can watch / log in
 DELAY = (0.8, 2.0)          # random pause (seconds) between photos
 SCROLL_PAUSE = 1.5
-STABLE_ROUNDS = 4           # stop scrolling after N rounds with no new items
+STABLE_ROUNDS = 6           # stop scrolling after N rounds with no new items
 # ---------------------------------------------------------------------------
 
 VIEWER_IMG = 'img[data-visualcompletion="media-vc-image"]'
@@ -50,19 +50,25 @@ def safe_name(s, maxlen=80):
 
 
 def scroll_collect(page, js_collect):
-    """Scroll to bottom repeatedly, accumulating whatever js_collect returns
-    (a list of strings or [href, label] pairs) so virtualised lists don't lose items."""
+    """Scroll like a human (real wheel events, small steps) and accumulate items,
+    so lazy loading triggers and virtualised lists don't lose anything."""
     seen = {}
     same = 0
+    page.mouse.move(700, 500)
     while same < STABLE_ROUNDS:
         for item in page.evaluate(js_collect):
-            key = item[0]
-            if key not in seen:
-                seen[key] = item
+            if item[0] not in seen:
+                seen[item[0]] = item
                 same = -1
         same += 1
-        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        # a few wheel steps, then jump to the very end as well
+        for _ in range(4):
+            page.mouse.wheel(0, 1200)
+            time.sleep(0.4)
+        page.keyboard.press("End")
         time.sleep(SCROLL_PAUSE)
+        print(f"    scrolling... {len(seen)} items", end="\r", flush=True)
+    print(" " * 40, end="\r")
     return list(seen.values())
 
 
