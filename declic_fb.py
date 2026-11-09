@@ -2,6 +2,9 @@
 """
 Download all album photos (full-res) from private Facebook groups you belong to.
 
+Output:
+    photos/<group_id>/<YY-MM-DD> <album name>/<YY-MM-DD> <album name> 001.jpg ...
+
 Setup:
     pip install playwright requests piexif
     playwright install chromium
@@ -20,6 +23,7 @@ The session is saved in ./fb_profile. Re-running is safe (existing photos are sk
 
 import argparse
 import datetime as dt
+import json
 import os
 import random
 import re
@@ -47,13 +51,16 @@ HEADLESS = False
 DELAY = (0.8, 2.0)          # random pause (seconds) between photos
 SCROLL_PAUSE = 1.5
 STABLE_ROUNDS = 6           # stop scrolling after N rounds with no new items
+NUM_SEP = " "               # between folder name and number in file names
+NO_DATE_PREFIX = "00-00-00" # used if no album date could be determined
 # ---------------------------------------------------------------------------
 
 VIEWER_IMG = 'img[data-visualcompletion="media-vc-image"]'
+MANIFEST = "_manifest.json"
 WALK = False
 DATE_OVERRIDE = None        # unix timestamp from --date
 DUMP_HTML = False
-_warned_formats = set()
+_warned = set()
 
 TS_RE = re.compile(r'"(?:creation_time|created_time|publish_time|upload_time)"\s*:\s*(\d{10})')
 
@@ -118,11 +125,47 @@ JS_BEST_IMG = """
 }
 """ % VIEWER_IMG
 
+JS_TITLE = """
+() => {
+  const bad = /^(\\d+[\\s\\u202f\\u00a0]*(photos?|vid[ée]os?)|albums?|photos?|vid[ée]os?|plus|more|medias?|m[ée]dias?|partager|share|facebook)$/i;
+  const root = document.querySelector('[role="main"]') || document.body;
+  const all = [];
+  for (const el of root.querySelectorAll('span[dir="auto"], h1, h2, h3')) {
+    const t = (el.innerText || '').trim();
+    if (!t || t.length > 120 || t.includes('\\n')) continue;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    all.push({t, size: parseFloat(cs.fontSize), weight: parseInt(cs.fontWeight) || 400,
+              top: r.top, visible: r.height > 0});
+  }
+  // 1) album names look like "Event ~ People" and never mention the group name
+  const seen = new Set();
+  const tilde = all.filter(x => x.t.includes('~') && !/d[ée]clic\\s*photo/i.test(x.t)
+                                && !seen.has(x.t) && seen.add(x.t));
+  if (tilde.length) {
+    tilde.sort((a, b) => (b.visible - a.visible) || (a.top - b.top));
+    return tilde.slice(0, 5);
+  }
+  // 2) fallback: largest visible text near the top
+  const out = all.filter(x => x.visible && x.top >= 0 && x.top <= 700 && !bad.test(x.t));
+  out.sort((a, b) => b.size - a.size || b.weight - a.weight || a.top - b.top);
+  return out.slice(0, 5);
+}
+"""
+
 
 # ------------------------------------------------------------ album title / date
 def get_album_title(page):
-    t = page.title() or ""
-    t = re.sub(r"^\(\d+\)\s*", "", t)
+    try:
+        page.wait_for_selector('a[href*="/photo/?fbid="]', timeout=15000)
+    except Exception:
+        pass
+    cands = page.evaluate(JS_TITLE)
+    if cands:
+        print("  title candidates: " + " | ".join(
+            f"{c['t']!r} ({c['size']:.0f}px)" for c in cands[:3]))
+        return cands[0]["t"]
+    t = re.sub(r"^\(\d+\)\s*", "", page.title() or "")
     t = re.sub(r"\s*[|\-–]\s*Facebook\s*$", "", t).strip()
     return None if (not t or t.lower() == "facebook") else t
 
@@ -137,7 +180,7 @@ def find_timestamps(html):
             if 1075000000 <= int(m.group(1)) <= now + 86400]
 
 
-def get_album_timestamp(page, album_html, folder, first_photo_url=None):
+def get_album_timestamp(page, album_html, first_photo_url=None):
     """Album upload time (unix). Uses --date if given, otherwise timestamps found in
     the page data of the album page and of the first photo's viewer page."""
     if DATE_OVERRIDE:
@@ -152,12 +195,14 @@ def get_album_timestamp(page, album_html, folder, first_photo_url=None):
     time.sleep(1.5)
     photo_html = page.content()
     if DUMP_HTML:
-        (folder / "_album_page.html").write_text(album_html, encoding="utf-8")
-        (folder / "_photo_page.html").write_text(photo_html, encoding="utf-8")
-        print(f"  dumped HTML into {folder}")
+        d = OUT_DIR / "_debug"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "album_page.html").write_text(album_html, encoding="utf-8")
+        (d / "photo_page.html").write_text(photo_html, encoding="utf-8")
+        print(f"  dumped HTML into {d}")
     cands = find_timestamps(album_html) + find_timestamps(photo_html)
     if not cands:
-        print("  WARNING: no album date found; files keep today's date. "
+        print("  WARNING: no album date found; using no date. "
               "Use --date YYYY-MM-DD or --dump-html")
         return None
     distinct = sorted(set(cands))
@@ -186,13 +231,72 @@ def apply_date(path, ts):
             piexif.insert(piexif.dump(exif), str(path))
         except Exception as e:
             print(f"    could not write EXIF to {path.name}: {e}")
-    elif ext not in (".jpg", ".jpeg") and ext not in _warned_formats:
-        _warned_formats.add(ext)
+    elif ext not in (".jpg", ".jpeg") and ext not in _warned:
+        _warned.add(ext)
         print(f"  NOTE: {ext} files: only the file date is set (no EXIF written)")
-    elif not piexif and "piexif" not in _warned_formats:
-        _warned_formats.add("piexif")
-        print("  NOTE: piexif not installed (pip install piexif); only file dates are set")
     os.utime(path, (ts, ts))   # after EXIF insert, which rewrites the file
+
+
+# ------------------------------------------------------------ folders / manifest
+def load_manifest(folder):
+    try:
+        return json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def save_manifest(folder, m):
+    (folder / MANIFEST).write_text(json.dumps(m, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def make_folder(group_id, label, ts, aid):
+    """<group>/<YY-MM-DD> <album name>. Reuses the folder if it belongs to this album,
+    otherwise adds ' (2)', ' (3)'... Returns (folder, manifest)."""
+    prefix = dt.datetime.fromtimestamp(ts).strftime("%y-%m-%d") if ts else NO_DATE_PREFIX
+    base = f"{prefix} {safe_name(label)}"
+    parent = OUT_DIR / group_id
+    parent.mkdir(parents=True, exist_ok=True)
+    n = 1
+    while True:
+        folder = parent / (base if n == 1 else f"{base} ({n})")
+        if not folder.exists():
+            folder.mkdir()
+            m = {"album_id": aid, "photos": {}}
+            save_manifest(folder, m)
+            return folder, m
+        m = load_manifest(folder)
+        if m and m.get("album_id") == aid:
+            return folder, m
+        if m is None and not any(folder.iterdir()):
+            m = {"album_id": aid, "photos": {}}
+            save_manifest(folder, m)
+            return folder, m
+        n += 1
+
+
+def next_dest(folder, i):
+    """Path (no extension) '<folder name> 001', skipping numbers already used."""
+    used = {p.stem for p in folder.iterdir()}
+    while f"{folder.name}{NUM_SEP}{i:03d}" in used:
+        i += 1
+    return folder / f"{folder.name}{NUM_SEP}{i:03d}"
+
+
+def already_downloaded(folder, m, pid):
+    fn = m["photos"].get(pid)
+    if fn and (folder / fn).exists():
+        return folder / fn
+    return None
+
+
+def record(folder, m, pid, path):
+    m["photos"][pid] = path.name
+    save_manifest(folder, m)
+
+
+def touch_existing(path, ts):
+    if ts and abs(path.stat().st_mtime - ts) > 1:
+        apply_date(path, ts)
 
 
 # ------------------------------------------------------------ downloading
@@ -221,39 +325,23 @@ def download(url, dest_no_ext):
     return dest
 
 
-def existing_file(folder, pid):
-    return next(folder.glob(f"*_{pid}.*"), None)
-
-
-def touch_existing(path, ts):
-    """Fix the date of a file downloaded in an earlier run, if needed."""
-    if ts and abs(path.stat().st_mtime - ts) > 1:
-        apply_date(path, ts)
-
-
-def prepare_album(page, group_id, url, label):
-    page.goto(url, wait_until="domcontentloaded")
-    time.sleep(3)
-    if not label:
-        label = get_album_title(page) or album_id(url)
-    folder = OUT_DIR / group_id / f"{safe_name(label)}__{album_id(url)}"
-    folder.mkdir(parents=True, exist_ok=True)
-    print(f"  Album: {label!r} -> {folder}")
-    return label, folder
-
-
 # ------------------------------------------------------------ default: grid mode
 def process_album(page, group_id, url, label=None, limit=None):
     if WALK:
         return process_album_walk(page, group_id, url, label, limit)
 
-    label, folder = prepare_album(page, group_id, url, label)
+    aid = album_id(url)
+    page.goto(url, wait_until="domcontentloaded")
+    time.sleep(3)
+    label = label or get_album_title(page) or aid
     photos = scroll_collect(page, JS_PHOTOS)
     album_html = page.content()
-    print(f"  {len(photos)} photos found")
+    print(f"  Album: {label!r}: {len(photos)} photos found")
     if not photos:
         return
-    ts = get_album_timestamp(page, album_html, folder, first_photo_url=photos[0][0])
+    ts = get_album_timestamp(page, album_html, first_photo_url=photos[0][0])
+    folder, m = make_folder(group_id, label, ts, aid)
+    print(f"  -> {folder}")
     if limit:
         photos = photos[:limit]
         print(f"  (limited to first {limit})")
@@ -261,20 +349,22 @@ def process_album(page, group_id, url, label=None, limit=None):
     ok = fail = skipped = 0
     for i, (purl, _) in enumerate(photos, 1):
         pid = photo_id(purl) or f"idx{i}"
-        have = existing_file(folder, pid)
+        have = already_downloaded(folder, m, pid)
         if have:
             touch_existing(have, ts)
             skipped += 1
             continue
-        dest = folder / f"{i:04d}_{pid}"
+        dest = next_dest(folder, i)
         for attempt in range(3):
             try:
                 src = get_full_res_url(page, purl)
                 if not src:
                     raise RuntimeError("no image found in viewer")
-                apply_date(download(src, dest), ts)
+                path = download(src, dest)
+                apply_date(path, ts)
+                record(folder, m, pid, path)
                 ok += 1
-                print(f"    {i}/{len(photos)}: {pid} saved")
+                print(f"    {i}/{len(photos)}: {path.name}")
                 break
             except Exception as e:
                 if attempt == 2:
@@ -320,13 +410,18 @@ def go_next(page, cur_id, timeout=15):
 
 
 def process_album_walk(page, group_id, url, label=None, limit=None):
-    label, folder = prepare_album(page, group_id, url, label)
+    aid = album_id(url)
+    page.goto(url, wait_until="domcontentloaded")
+    time.sleep(3)
+    label = label or get_album_title(page) or aid
     page.wait_for_selector('a[href*="/photo/?fbid="]', timeout=30000)
     album_html = page.content()
     first = page.evaluate(JS_PHOTOS)[0][0]
     page.goto(first, wait_until="domcontentloaded")
     page.wait_for_selector(VIEWER_IMG, timeout=30000)
-    ts = get_album_timestamp(page, album_html, folder)   # already on the first photo
+    ts = get_album_timestamp(page, album_html)   # already on the first photo
+    folder, m = make_folder(group_id, label, ts, aid)
+    print(f"  Album: {label!r} -> {folder}")
 
     seen, prev_src = [], None
     ok = skipped = fail = 0
@@ -334,7 +429,7 @@ def process_album_walk(page, group_id, url, label=None, limit=None):
     while cur and cur not in seen:
         seen.append(cur)
         i = len(seen)
-        have = existing_file(folder, cur)
+        have = already_downloaded(folder, m, cur)
         if have:
             touch_existing(have, ts)
             skipped += 1
@@ -345,10 +440,12 @@ def process_album_walk(page, group_id, url, label=None, limit=None):
                 src = wait_new_image(page, prev_src)
                 if not src:
                     raise RuntimeError("no hi-res image found in viewer")
-                apply_date(download(src, folder / f"{i:04d}_{cur}"), ts)
+                path = download(src, next_dest(folder, i))
+                apply_date(path, ts)
+                record(folder, m, cur, path)
                 prev_src = src
                 ok += 1
-                print(f"    {i}: {cur} saved")
+                print(f"    {i}: {path.name}")
             except Exception as e:
                 fail += 1
                 print(f"    {i}: {cur} FAILED: {e}")
