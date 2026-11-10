@@ -4,21 +4,35 @@ Download all album photos (full-res) from private Facebook groups you belong to.
 
 Output:
     photos/<group_id>/<YY-MM-DD> <album name>/<YY-MM-DD> <album name> 001.jpg ...
+    photos/_albums_<group_id>.txt     album index + progress (also used as a cache)
+
+Resume model (built for ~200 albums / 30k photos per group):
+  * The albums list is cached in photos/_albums_<group>.txt and is only re-scanned
+    with --refresh-albums.
+  * Every album folder has a _manifest.json: the frozen photo list, the album date
+    and which photos are saved.
+  * An album that finished is marked complete and never touched again (no page loads).
+  * An interrupted album continues from its cached photo list (no re-scrolling).
+  * Files are written as .part and renamed, the manifest is written atomically,
+    so Ctrl-C / crashes / power loss never leave a half-written state.
 
 Setup:
     pip install playwright requests piexif
     playwright install chromium
 
 Usage:
-    python fb_group_albums.py                       # all groups in GROUP_IDS
-    python fb_group_albums.py --album URL           # one album (name taken from the page)
-    python fb_group_albums.py --album URL --limit 5 # only the first 5 photos
+    python fb_group_albums.py                         # everything in GROUP_IDS
+    python fb_group_albums.py --group 123             # one group
+    python fb_group_albums.py --status                # progress report, no browser
+    python fb_group_albums.py --list-albums           # (re)scan album lists only, no downloads
+    python fb_group_albums.py --refresh-albums        # re-scan album lists, then download
+    python fb_group_albums.py --album URL [--limit 5] # test one album
+    python fb_group_albums.py --album URL --force     # re-check an album marked complete
     python fb_group_albums.py --album URL --date 2025-05-24   # force the date
     python fb_group_albums.py --album URL --dump-html          # debug date detection
-    python fb_group_albums.py --walk ...            # slower viewer-stepping method
 
 First run: log in to Facebook in the browser window, then press Enter.
-The session is saved in ./fb_profile. Re-running is safe (existing photos are skipped).
+The session is saved in ./fb_profile.
 """
 
 import argparse
@@ -27,6 +41,7 @@ import json
 import os
 import random
 import re
+import sys
 import time
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -42,27 +57,39 @@ except ImportError:
 # ------------------------------------------------------------------ config
 GROUP_IDS = [
     "459605726821281",
-    "2537173629974633",
-    "1356838289932799"
+    # "SECOND_GROUP_ID",
+    # "THIRD_GROUP_ID",
 ]
 OUT_DIR = Path("photos")
 PROFILE_DIR = Path("fb_profile")
 HEADLESS = False
 DELAY = (0.8, 2.0)          # random pause (seconds) between photos
 SCROLL_PAUSE = 1.5
-STABLE_ROUNDS = 6           # stop scrolling after N rounds with no new items
+STABLE_ROUNDS = 6           # photo grids: stop after N scroll rounds with nothing new
+ALBUM_STABLE_ROUNDS = 8     # albums list: a bit more patient (one-time cost)
 NUM_SEP = " "               # between folder name and number in file names
 NO_DATE_PREFIX = "00-00-00" # used if no album date could be determined
+MAX_CONSEC_FAIL = 6         # stop the run if this many photos fail in a row
+LISTING_RETRIES = 3         # scans of one album when fewer photos than the tile says
 # ---------------------------------------------------------------------------
 
 VIEWER_IMG = 'img[data-visualcompletion="media-vc-image"]'
+PHOTO_LINK = 'a[href*="/photo/?fbid="]'
 MANIFEST = "_manifest.json"
-WALK = False
 DATE_OVERRIDE = None        # unix timestamp from --date
 DUMP_HTML = False
+STATS = {"photos": 0, "seconds": 0.0}
 _warned = set()
+_consec_fail = 0
+
+SESSION = requests.Session()
+SESSION.headers["User-Agent"] = "Mozilla/5.0"
 
 TS_RE = re.compile(r'"(?:creation_time|created_time|publish_time|upload_time)"\s*:\s*(\d{10})')
+
+
+class Blocked(Exception):
+    """Facebook logged us out / shows a checkpoint / everything suddenly fails."""
 
 
 def pause(a=None, b=None):
@@ -82,24 +109,53 @@ def photo_id(url):
     return parse_qs(urlparse(url).query).get("fbid", [None])[0]
 
 
+def photo_url(aid, pid):
+    return f"https://www.facebook.com/photo/?fbid={pid}&set=oa.{aid}"
+
+
+def canon_url(aid):
+    return f"https://www.facebook.com/media/set/?set=oa.{aid}&type=3"
+
+
+def parse_count(text):
+    m = re.search(r"\d[\d\s\u202f\u00a0.,]*", text or "")
+    digits = re.sub(r"\D", "", m.group(0)) if m else ""
+    return int(digits) if digits else None
+
+
+def atomic_write(path, text):
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def check_blocked(page):
+    if re.search(r"facebook\.com/(login|checkpoint|recover)", page.url):
+        raise Blocked(f"Facebook sent the browser to {page.url}")
+
+
 # ------------------------------------------------------------ scrolling
-def scroll_collect(page, js_collect):
-    """Scroll with real wheel events and accumulate items (survives virtualised lists)."""
+def scroll_collect(page, js_collect, stable=STABLE_ROUNDS, target=None):
+    """Scroll with real wheel events and accumulate items (survives virtualised lists).
+    Stops after `stable` rounds with nothing new, or as soon as `target` items are seen."""
     seen = {}
     same = 0
     page.mouse.move(700, 500)
-    while same < STABLE_ROUNDS:
+    while True:
+        grew = False
         for item in page.evaluate(js_collect):
             if item[0] not in seen:
                 seen[item[0]] = item
-                same = -1
-        same += 1
+                grew = True
+        same = 0 if grew else same + 1
+        print(f"    scrolling... {len(seen)} items", end="\r", flush=True)
+        if same >= stable or (target and len(seen) >= target):
+            break
         for _ in range(4):
             page.mouse.wheel(0, 1200)
             time.sleep(0.4)
         page.keyboard.press("End")
         time.sleep(SCROLL_PAUSE)
-        print(f"    scrolling... {len(seen)} items", end="\r", flush=True)
     print(" " * 40, end="\r")
     return list(seen.values())
 
@@ -158,10 +214,6 @@ JS_TITLE = """
 
 # ------------------------------------------------------------ album title / date
 def get_album_title(page):
-    try:
-        page.wait_for_selector('a[href*="/photo/?fbid="]', timeout=15000)
-    except Exception:
-        pass
     cands = page.evaluate(JS_TITLE)
     if cands:
         print("  title candidates: " + " | ".join(
@@ -190,6 +242,7 @@ def get_album_timestamp(page, album_html, first_photo_url=None):
         return DATE_OVERRIDE
     if first_photo_url:
         page.goto(first_photo_url, wait_until="domcontentloaded")
+        check_blocked(page)
         try:
             page.wait_for_selector(VIEWER_IMG, timeout=30000)
         except Exception:
@@ -239,45 +292,68 @@ def apply_date(path, ts):
     os.utime(path, (ts, ts))   # after EXIF insert, which rewrites the file
 
 
-# ------------------------------------------------------------ folders / manifest
+# ------------------------------------------------------------ manifests / folders
+def new_manifest(aid):
+    return {"album_id": aid, "label": None, "ts": None, "expected": None,
+            "photo_ids": [], "listing_ok": False, "listing_attempts": 0,
+            "photos": {}, "complete": False}
+
+
 def load_manifest(folder):
-    try:
-        return json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
-    except Exception:
+    p = folder / MANIFEST
+    if not p.exists():
         return None
+    m = json.loads(p.read_text(encoding="utf-8"))
+    for k, v in new_manifest(m.get("album_id")).items():
+        m.setdefault(k, v)          # manifests written by older versions
+    return m
 
 
 def save_manifest(folder, m):
-    (folder / MANIFEST).write_text(json.dumps(m, indent=1, ensure_ascii=False), encoding="utf-8")
+    atomic_write(folder / MANIFEST, json.dumps(m, indent=1, ensure_ascii=False))
 
 
-def make_folder(group_id, label, ts, aid):
-    """<group>/<YY-MM-DD> <album name>. Reuses the folder if it belongs to this album,
-    otherwise adds ' (2)', ' (3)'... Returns (folder, manifest)."""
+def build_index(gid):
+    """{album_id: (folder, manifest)} for everything already on disk for this group."""
+    idx = {}
+    parent = OUT_DIR / gid
+    if parent.is_dir():
+        for d in sorted(parent.iterdir()):
+            if not d.is_dir():
+                continue
+            try:
+                m = load_manifest(d)
+            except Exception as e:
+                print(f"  WARNING: unreadable manifest in {d.name} ({e}); "
+                      f"this album will be downloaded again into a new folder")
+                continue
+            if m and m.get("album_id"):
+                idx[m["album_id"]] = (d, m)
+    return idx
+
+
+def make_folder(gid, label, ts, aid):
+    """New album folder '<YY-MM-DD> <album name>' (' (2)', ' (3)'... on a name clash)."""
     prefix = dt.datetime.fromtimestamp(ts).strftime("%y-%m-%d") if ts else NO_DATE_PREFIX
     base = f"{prefix} {safe_name(label)}"
-    parent = OUT_DIR / group_id
+    parent = OUT_DIR / gid
     parent.mkdir(parents=True, exist_ok=True)
     n = 1
     while True:
         folder = parent / (base if n == 1 else f"{base} ({n})")
         if not folder.exists():
             folder.mkdir()
-            m = {"album_id": aid, "photos": {}}
-            save_manifest(folder, m)
-            return folder, m
-        m = load_manifest(folder)
-        if m and m.get("album_id") == aid:
-            return folder, m
-        if m is None and not any(folder.iterdir()):
-            m = {"album_id": aid, "photos": {}}
-            save_manifest(folder, m)
-            return folder, m
+            break
+        if not any(folder.iterdir()):
+            break
         n += 1
+    m = new_manifest(aid)
+    save_manifest(folder, m)
+    return folder, m
 
 
 def next_dest(folder, i):
-    """Path (no extension) '<folder name> 001', skipping numbers already used."""
+    """Path WITHOUT extension: '<folder name> 001', skipping numbers already used."""
     used = {p.stem for p in folder.iterdir()}
     while f"{folder.name}{NUM_SEP}{i:03d}" in used:
         i += 1
@@ -286,14 +362,7 @@ def next_dest(folder, i):
 
 def already_downloaded(folder, m, pid):
     fn = m["photos"].get(pid)
-    if fn and (folder / fn).exists():
-        return folder / fn
-    return None
-
-
-def record(folder, m, pid, path):
-    m["photos"][pid] = path.name
-    save_manifest(folder, m)
+    return (folder / fn) if fn and (folder / fn).exists() else None
 
 
 def touch_existing(path, ts):
@@ -301,9 +370,105 @@ def touch_existing(path, ts):
         apply_date(path, ts)
 
 
+def album_status(m):
+    if not m:
+        return "todo"
+    if m["complete"]:
+        return "done"
+    total = len(m["photo_ids"]) or m["expected"] or "?"
+    return f"partial {len(m['photos'])}/{total}"
+
+
+# ------------------------------------------------------------ albums index file
+def albums_path(gid):
+    return OUT_DIR / f"_albums_{gid}.txt"
+
+
+def load_albums(gid):
+    """{album_id: {aid,label,expected,url}} from the cache file (new TSV or old format)."""
+    albums = {}
+    p = albums_path(gid)
+    if not p.exists():
+        return albums
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        if "\t" in line:
+            parts = (line.split("\t", 4) + [""] * 5)[:5]
+            aid, exp, _status, label, url = parts
+        else:                                   # old: "  1. name | 69 photos | https://..."
+            try:
+                label, exp, url = line.split(". ", 1)[1].rsplit(" | ", 2)
+            except Exception:
+                continue
+            aid = album_id(url)
+        aid = aid.strip()
+        if not aid or aid == "album":
+            continue
+        albums[aid] = {"aid": aid, "label": label.strip(), "expected": parse_count(exp),
+                       "url": url.strip() or canon_url(aid)}
+    return albums
+
+
+def write_albums(gid, albums, index):
+    lines = ["# album_id\tphotos\tstatus\tname\turl   "
+             "(cache + progress; safe to delete, albums are then re-scanned)"]
+    for a in albums.values():
+        m = index.get(a["aid"], (None, None))[1]
+        label = re.sub(r"[\t\r\n]+", " ", a["label"] or "")
+        lines.append("\t".join([a["aid"], str(a["expected"] or "?"), album_status(m),
+                                label, a["url"]]))
+    OUT_DIR.mkdir(exist_ok=True)
+    atomic_write(albums_path(gid), "\n".join(lines) + "\n")
+
+
+def scrape_albums(page, gid):
+    page.goto(f"https://www.facebook.com/groups/{gid}/media/albums", wait_until="domcontentloaded")
+    check_blocked(page)
+    time.sleep(4)
+    try:
+        page.wait_for_selector('a[href*="/media/set/?set=oa."]', timeout=30000)
+    except Exception:
+        pass
+    print("  scrolling the albums list...")
+    found = {}
+    for url, label, count in scroll_collect(page, JS_ALBUMS, stable=ALBUM_STABLE_ROUNDS):
+        aid = album_id(url)
+        if aid == "album":
+            continue
+        if aid not in found or (label and not found[aid]["label"]):
+            found[aid] = {"aid": aid, "label": label, "expected": parse_count(count),
+                          "url": canon_url(aid)}
+    print(f"  found {len(found)} albums")
+    return found
+
+
+def get_albums(page, gid, refresh, index):
+    """Cached album list; scans Facebook only if there is no cache or refresh=True."""
+    albums = load_albums(gid)
+    if albums and not refresh:
+        print(f"Using cached album list: {len(albums)} albums ({albums_path(gid)}); "
+              f"use --refresh-albums to re-scan")
+        return albums
+    found = scrape_albums(page, gid)
+    new = 0
+    for aid, a in found.items():
+        if aid not in albums:
+            albums[aid] = a
+            new += 1
+        else:
+            old = albums[aid]
+            old["label"] = old["label"] or a["label"]
+            old["expected"] = old["expected"] or a["expected"]
+    print(f"  {new} new album(s), {len(albums)} known in total")
+    write_albums(gid, albums, index)
+    return albums
+
+
 # ------------------------------------------------------------ downloading
-def get_full_res_url(page, photo_url, min_width=1000, timeout=20):
-    page.goto(photo_url, wait_until="domcontentloaded")
+def get_full_res_url(page, url, min_width=1000, timeout=20):
+    page.goto(url, wait_until="domcontentloaded")
+    check_blocked(page)
     end = time.time() + timeout
     best = None
     while time.time() < end:
@@ -316,240 +481,282 @@ def get_full_res_url(page, photo_url, min_width=1000, timeout=20):
     return best["src"] if best else None
 
 
-def download(url, dest_no_ext):
-    r = requests.get(url, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
+def fetch(url):
+    r = SESSION.get(url, timeout=60)
     r.raise_for_status()
-    ctype = r.headers.get("content-type", "")
+    ctype = r.headers.get("content-type", "").split(";")[0].strip()
+    if "html" in ctype or "json" in ctype or not r.content:
+        raise RuntimeError(f"unexpected response ({ctype or 'empty'})")
     ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
-           "image/avif": ".avif", "image/gif": ".gif"}.get(ctype.split(";")[0], ".jpg")
-    dest = dest_no_ext.with_suffix(ext)
-    dest.write_bytes(r.content)
-    return dest
+           "image/avif": ".avif", "image/gif": ".gif"}.get(ctype, ".jpg")
+    return r.content, ext
 
 
-# ------------------------------------------------------------ default: grid mode
-def process_album(page, group_id, url, label=None, limit=None):
-    if WALK:
-        return process_album_walk(page, group_id, url, label, limit)
+def save_photo(folder, m, pid, src, dest_no_ext, ts):
+    """Crash-safe: write .part, record it in the manifest, then rename into place."""
+    data, ext = fetch(src)
+    final = dest_no_ext.parent / (dest_no_ext.name + ext)     # NOT with_suffix(): names may contain dots
+    part = final.parent / (final.name + ".part")
+    part.write_bytes(data)
+    m["photos"][pid] = final.name
+    save_manifest(folder, m)
+    os.replace(part, final)
+    apply_date(final, ts)
+    return final
 
+
+def discover_album(page, gid, url, label, expected, m, folder):
+    """Open the album page, scroll until every photo is listed, find the album date,
+    create the folder and freeze the photo list in the manifest."""
     aid = album_id(url)
     page.goto(url, wait_until="domcontentloaded")
-    time.sleep(3)
-    label = label or get_album_title(page) or aid
-    photos = scroll_collect(page, JS_PHOTOS)
+    check_blocked(page)
+    try:                                   # wait until the grid has really rendered
+        page.wait_for_selector(PHOTO_LINK, timeout=30000)
+    except Exception:
+        pass
+    time.sleep(2)
+    label = label or (m and m["label"]) or get_album_title(page) or aid
+    links = scroll_collect(page, JS_PHOTOS, target=expected)
     album_html = page.content()
-    print(f"  Album: {label!r}: {len(photos)} photos found")
-    if not photos:
-        return
-    ts = get_album_timestamp(page, album_html, first_photo_url=photos[0][0])
-    folder, m = make_folder(group_id, label, ts, aid)
-    print(f"  -> {folder}")
-    if limit:
-        photos = photos[:limit]
-        print(f"  (limited to first {limit})")
+    ids = []
+    for href, _ in links:
+        pid = photo_id(href)
+        if pid and pid not in ids:
+            ids.append(pid)
+    print(f"  Album: {label!r}: {len(ids)} photos found"
+          + (f" (album says {expected})" if expected else ""))
+    if not ids:
+        raise RuntimeError("no photos found on the album page")
 
-    ok = fail = skipped = 0
-    for i, (purl, _) in enumerate(photos, 1):
-        pid = photo_id(purl) or f"idx{i}"
+    ts = DATE_OVERRIDE or (m and m["ts"]) or get_album_timestamp(
+        page, album_html, first_photo_url=photo_url(aid, ids[0]))
+    if folder is None:
+        folder, m = make_folder(gid, label, ts, aid)
+    if m["photo_ids"]:                      # keep ids from an earlier scan that this one missed
+        ids += [p for p in m["photo_ids"] if p not in ids]
+
+    attempts = m["listing_attempts"] + 1
+    expected = expected or m["expected"]
+    if expected and len(ids) < expected:
+        ok = attempts >= LISTING_RETRIES
+        print(f"  WARNING: found {len(ids)} of {expected} photos - "
+              + (f"accepting after {attempts} scans" if ok else "will re-scan on the next run"))
+    else:
+        ok = True
+    m.update(label=label, ts=ts, expected=expected, photo_ids=ids,
+             listing_ok=ok, listing_attempts=attempts)
+    save_manifest(folder, m)
+    return ids, label, ts, folder, m
+
+
+def process_album(page, gid, url, label=None, expected=None, index=None, limit=None, force=False):
+    global _consec_fail
+    index = index if index is not None else {}
+    aid = album_id(url)
+    folder, m = index.get(aid, (None, None))
+
+    if m and m["complete"] and not force:
+        print(f"  already complete ({folder.name}); use --force to re-check")
+        return "done"
+
+    if m and m["listing_ok"] and m["photo_ids"] and not force:
+        ids = m["photo_ids"]
+        label = m["label"] or label or aid
+        ts = DATE_OVERRIDE or m["ts"]
+        if ts is None:                      # date detection failed earlier: try again
+            ts = get_album_timestamp(page, "", first_photo_url=photo_url(aid, ids[0]))
+        if ts != m["ts"]:
+            m["ts"] = ts
+            save_manifest(folder, m)
+        print(f"  Album {label!r}: {len(ids)} photos (cached list, no scrolling) -> {folder}")
+    else:
+        ids, label, ts, folder, m = discover_album(page, gid, url, label, expected, m, folder)
+        print(f"  -> {folder}")
+    index[aid] = (folder, m)
+
+    todo = ids[:limit] if limit else ids
+    if limit:
+        print(f"  (limited to first {limit})")
+    ok_n = fail = skipped = 0
+    err = None
+    t0 = time.time()
+    for i, pid in enumerate(todo, 1):
         have = already_downloaded(folder, m, pid)
         if have:
             touch_existing(have, ts)
             skipped += 1
             continue
         dest = next_dest(folder, i)
+        saved = None
         for attempt in range(3):
             try:
-                src = get_full_res_url(page, purl)
+                src = get_full_res_url(page, photo_url(aid, pid))
                 if not src:
                     raise RuntimeError("no image found in viewer")
-                path = download(src, dest)
-                apply_date(path, ts)
-                record(folder, m, pid, path)
-                ok += 1
-                print(f"    {i}/{len(photos)}: {path.name}")
+                saved = save_photo(folder, m, pid, src, dest, ts)
                 break
+            except Blocked:
+                raise
             except Exception as e:
-                if attempt == 2:
-                    fail += 1
-                    print(f"    {i}: {pid} FAILED: {e}")
-                else:
+                err = e
+                if attempt < 2:
                     time.sleep(3 * (attempt + 1))
-        pause()
-    print(f"  -> done: {ok} new, {skipped} already there, {fail} failed")
-
-
-# ------------------------------------------------------------ --walk mode
-def current_best_img(page):
-    return page.evaluate(JS_BEST_IMG)
-
-
-def wait_new_image(page, prev_src, min_width=1000, timeout=20):
-    end = time.time() + timeout
-    best = None
-    while time.time() < end:
-        info = current_best_img(page)
-        if info and info["done"] and info["src"] != prev_src:
-            best = info
-            if info["w"] >= min_width:
-                break
-        time.sleep(0.4)
-    return best["src"] if best else None
-
-
-def go_next(page, cur_id, timeout=15):
-    nxt = page.locator('[aria-label="Next photo"]')
-    if nxt.count():
-        nxt.first.click()
-    else:
-        page.keyboard.press("ArrowRight")
-    end = time.time() + timeout
-    while time.time() < end:
-        nid = photo_id(page.url)
-        if nid and nid != cur_id:
-            return nid
-        time.sleep(0.3)
-    return None
-
-
-def process_album_walk(page, group_id, url, label=None, limit=None):
-    aid = album_id(url)
-    page.goto(url, wait_until="domcontentloaded")
-    time.sleep(3)
-    label = label or get_album_title(page) or aid
-    page.wait_for_selector('a[href*="/photo/?fbid="]', timeout=30000)
-    album_html = page.content()
-    first = page.evaluate(JS_PHOTOS)[0][0]
-    page.goto(first, wait_until="domcontentloaded")
-    page.wait_for_selector(VIEWER_IMG, timeout=30000)
-    ts = get_album_timestamp(page, album_html)   # already on the first photo
-    folder, m = make_folder(group_id, label, ts, aid)
-    print(f"  Album: {label!r} -> {folder}")
-
-    seen, prev_src = [], None
-    ok = skipped = fail = 0
-    cur = photo_id(page.url)
-    while cur and cur not in seen:
-        seen.append(cur)
-        i = len(seen)
-        have = already_downloaded(folder, m, cur)
-        if have:
-            touch_existing(have, ts)
-            skipped += 1
-            info = current_best_img(page)
-            prev_src = info["src"] if info else prev_src
+        if saved:
+            _consec_fail = 0
+            ok_n += 1
+            print(f"    {i}/{len(todo)}: {saved.name}")
         else:
-            try:
-                src = wait_new_image(page, prev_src)
-                if not src:
-                    raise RuntimeError("no hi-res image found in viewer")
-                path = download(src, next_dest(folder, i))
-                apply_date(path, ts)
-                record(folder, m, cur, path)
-                prev_src = src
-                ok += 1
-                print(f"    {i}: {path.name}")
-            except Exception as e:
-                fail += 1
-                print(f"    {i}: {cur} FAILED: {e}")
-        if limit and i >= limit:
-            print(f"  (stopped at limit {limit})")
-            break
+            fail += 1
+            _consec_fail += 1
+            print(f"    {i}: {pid} FAILED: {err}")
+            if _consec_fail >= MAX_CONSEC_FAIL:
+                raise Blocked(f"{MAX_CONSEC_FAIL} photos failed in a row (last error: {err})")
         pause()
-        cur = go_next(page, cur)
-        if cur is None:
-            print("  Next did nothing -> end of album")
-            break
-    print(f"  -> done: {ok} new, {skipped} already there, {fail} failed "
-          f"({len(seen)} photos visited)")
+    STATS["photos"] += ok_n
+    STATS["seconds"] += time.time() - t0
+
+    missing = [p for p in ids if not already_downloaded(folder, m, p)]
+    complete = not missing and m["listing_ok"]
+    m["complete"] = complete
+    save_manifest(folder, m)
+    print(f"  -> {ok_n} new, {skipped} already there, {fail} failed"
+          + ("  => ALBUM COMPLETE" if complete else f"  => {len(missing)} photos still missing"))
+    return "done" if complete else "partial"
 
 
-# ------------------------------------------------------------ main
+# ------------------------------------------------------------ commands
 def list_albums(page, gid):
-    """Dry run: discover albums of a group, print and save them. No downloads."""
-    page.goto(f"https://www.facebook.com/groups/{gid}/media/albums", wait_until="domcontentloaded")
-    time.sleep(4)
-    raw = scroll_collect(page, JS_ALBUMS)
-    albums, seen_ids = [], set()
-    for url, label, count in raw:
-        aid = album_id(url)
-        if aid not in seen_ids:
-            seen_ids.add(aid)
-            albums.append((aid, label, count, url))
-    total = 0
-    lines = []
-    for n, (aid, label, count, url) in enumerate(albums, 1):
-        m = re.search(r"\d[\d\s\u202f\u00a0.,]*", count or "")
-        if m:
-            total += int(re.sub(r"\D", "", m.group(0)) or 0)
-        lines.append(f"{n:3d}. {label or '(no name)'} | {count or '?'} | {url}")
+    albums = get_albums(page, gid, True, build_index(gid))
+    index = build_index(gid)
+    total = sum(a["expected"] or 0 for a in albums.values())
     print(f"\n=== Group {gid}: {len(albums)} albums, ~{total} photos in total ===")
-    print("\n".join(lines))
-    OUT_DIR.mkdir(exist_ok=True)
-    (OUT_DIR / f"_albums_{gid}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"(saved to {OUT_DIR / f'_albums_{gid}.txt'})")
-    return albums
+    for n, a in enumerate(albums.values(), 1):
+        status = album_status(index.get(a["aid"], (None, None))[1])
+        print(f"{n:3d}. {a['label'] or '(no name)'} | {a['expected'] or '?'} photos | {status} | {a['url']}")
+    print(f"(saved to {albums_path(gid)})")
+
+
+def print_status(groups):
+    for gid in groups:
+        albums = load_albums(gid)
+        index = build_index(gid)
+        if not albums and not index:
+            print(f"Group {gid}: nothing yet (run --list-albums first)")
+            continue
+        done = [a for a in albums if index.get(a, (0, None))[1] and index[a][1]["complete"]]
+        saved = sum(len(m["photos"]) for _, m in index.values())
+        expected = sum(a["expected"] or 0 for a in albums.values())
+        print(f"Group {gid}: {len(albums)} albums | {len(done)} complete | "
+              f"{len(albums) - len(done)} to do | {saved} photos saved of ~{expected}")
+        todo = [a for aid, a in albums.items() if aid not in done]
+        for a in todo[:40]:
+            st = album_status(index.get(a["aid"], (None, None))[1])
+            print(f"   {st:>16}  {a['label'] or a['aid']}")
+        if len(todo) > 40:
+            print(f"   ... and {len(todo) - 40} more")
+
+
+def run_group(page, gid, args):
+    print(f"\n=== Group {gid} ===")
+    index = build_index(gid)
+    albums = get_albums(page, gid, args.refresh_albums, index)
+    pending = [a for a in albums.values()
+               if args.force or not (index.get(a["aid"]) and index[a["aid"]][1]["complete"])]
+    print(f"{len(albums)} albums: {len(albums) - len(pending)} already complete, "
+          f"{len(pending)} to do")
+    failed = []
+    try:
+        for k, a in enumerate(pending, 1):
+            print(f"\n[{k}/{len(pending)}] {a['label'] or a['aid']}")
+            try:
+                status = process_album(page, gid, a["url"], a["label"] or None, a["expected"],
+                                       index, force=args.force)
+            except (Blocked, KeyboardInterrupt):
+                raise
+            except Exception as e:
+                status = "failed"
+                print(f"  ALBUM FAILED: {e}")
+            if status != "done":
+                failed.append(a["label"] or a["aid"])
+            write_albums(gid, albums, index)
+            if STATS["photos"] >= 20:
+                per = STATS["seconds"] / STATS["photos"]
+                left = sum(x["expected"] or 0 for x in pending[k:])
+                print(f"  progress: {k}/{len(pending)} albums | ~{left} photos left | "
+                      f"~{left * per / 3600:.1f} h at {per:.1f} s/photo")
+            pause(2, 4)
+    finally:
+        write_albums(gid, albums, index)
+    if failed:
+        print(f"\nGroup {gid}: {len(failed)} album(s) not complete - re-run to retry them:")
+        for name in failed:
+            print(f"   - {name}")
+    else:
+        print(f"\nGroup {gid}: all albums complete.")
 
 
 def main():
-    global WALK, DATE_OVERRIDE, DUMP_HTML
+    global DATE_OVERRIDE, DUMP_HTML
     ap = argparse.ArgumentParser()
     ap.add_argument("--album", help="Process a single album URL (skips the group crawl)")
-    ap.add_argument("--limit", type=int, help="Only the first N photos of the album")
-    ap.add_argument("--list-albums", action="store_true",
-                    help="Dry run: only list the albums of the group(s), download nothing")
+    ap.add_argument("--limit", type=int, help="With --album: only the first N photos")
     ap.add_argument("--group", help="Only this group ID (instead of GROUP_IDS)")
-    ap.add_argument("--walk", action="store_true", help="Use the slower viewer-stepping method")
+    ap.add_argument("--status", action="store_true", help="Show progress from local files, no browser")
+    ap.add_argument("--list-albums", action="store_true",
+                    help="Scan the album list(s) and update the cache; download nothing")
+    ap.add_argument("--refresh-albums", action="store_true",
+                    help="Re-scan the album list(s) for new albums before downloading")
+    ap.add_argument("--force", action="store_true",
+                    help="Ignore 'complete' flags and cached photo lists (re-check albums)")
     ap.add_argument("--date", help="Force the date, e.g. 2025-05-24 or '2025-05-24 18:30'")
     ap.add_argument("--dump-html", action="store_true", help="Save album/photo HTML for debugging")
     args = ap.parse_args()
-    WALK, DUMP_HTML = args.walk, args.dump_html
+    DUMP_HTML = args.dump_html
     if args.date:
         fmt = "%Y-%m-%d %H:%M" if " " in args.date else "%Y-%m-%d"
         DATE_OVERRIDE = int(dt.datetime.strptime(args.date, fmt).timestamp())
+    groups = [args.group] if args.group else GROUP_IDS
+
+    if args.status:
+        print_status(groups)
+        return
     if not piexif:
         print("NOTE: piexif not installed -> only file dates will be set (pip install piexif)")
 
     OUT_DIR.mkdir(exist_ok=True)
+    code = 0
     with sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(
             str(PROFILE_DIR), headless=HEADLESS, viewport={"width": 1400, "height": 1000}
         )
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        try:
+            page.goto("https://www.facebook.com/", wait_until="domcontentloaded")
+            time.sleep(3)
+            if page.locator('input[name="email"]').count() or "login" in page.url:
+                input("Log in to Facebook in the browser window, then press Enter here... ")
 
-        page.goto("https://www.facebook.com/", wait_until="domcontentloaded")
-        time.sleep(3)
-        if page.locator('input[name="email"]').count() or "login" in page.url:
-            input("Log in to Facebook in the browser window, then press Enter here... ")
-
-        if args.album:
-            process_album(page, "single", args.album, None, limit=args.limit)
+            if args.album:
+                process_album(page, "single", args.album, None, None, build_index("single"),
+                              limit=args.limit, force=args.force)
+            elif args.list_albums:
+                for gid in groups:
+                    list_albums(page, gid)
+            else:
+                for gid in groups:
+                    run_group(page, gid, args)
+                print("\nAll done.")
+        except Blocked as e:
+            print(f"\nSTOPPED: {e}\nCheck the browser window (login / checkpoint / captcha), "
+                  f"fix it, then re-run - everything done so far is kept.")
+            code = 2
+        except KeyboardInterrupt:
+            print("\nInterrupted. Progress is saved; re-run to continue.")
+            code = 130
+        finally:
             ctx.close()
-            print("\nSingle album done.")
-            return
-
-        groups = [args.group] if args.group else GROUP_IDS
-        if args.list_albums:
-            for gid in groups:
-                list_albums(page, gid)
-            ctx.close()
-            return
-
-        for gid in groups:
-            print(f"\n=== Group {gid} ===")
-            page.goto(f"https://www.facebook.com/groups/{gid}/media/albums",
-                      wait_until="domcontentloaded")
-            time.sleep(4)
-            albums = scroll_collect(page, JS_ALBUMS)
-            print(f"Found {len(albums)} albums")
-            for url, label, *_ in albums:
-                try:
-                    process_album(page, gid, url, label or None)
-                except Exception as e:
-                    print(f"  ALBUM FAILED {url}: {e}")
-                pause(2, 4)
-
-        ctx.close()
-    print("\nAll done.")
+    sys.exit(code)
 
 
 if __name__ == "__main__":
