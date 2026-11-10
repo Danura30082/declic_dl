@@ -42,8 +42,8 @@ except ImportError:
 # ------------------------------------------------------------------ config
 GROUP_IDS = [
     "459605726821281",
-    # "SECOND_GROUP_ID",
-    # "THIRD_GROUP_ID",
+    "2537173629974633",
+    "1356838289932799"
 ]
 OUT_DIR = Path("photos")
 PROFILE_DIR = Path("fb_profile")
@@ -107,8 +107,10 @@ def scroll_collect(page, js_collect):
 JS_ALBUMS = """
 () => [...document.querySelectorAll('a[href*="/media/set/?set=oa."]')].map(a => {
     const img = a.querySelector('img');
-    const label = (img && img.alt) || a.innerText.split('\\n')[0] || '';
-    return [a.href, label];
+    const lines = a.innerText.split('\\n').map(x => x.trim()).filter(Boolean);
+    const label = (img && img.alt) || lines[0] || '';
+    const count = lines.find(x => /\\d/.test(x) && /(photo|vid)/i.test(x)) || '';
+    return [a.href, label, count];
 })
 """
 
@@ -462,11 +464,40 @@ def process_album_walk(page, group_id, url, label=None, limit=None):
 
 
 # ------------------------------------------------------------ main
+def list_albums(page, gid):
+    """Dry run: discover albums of a group, print and save them. No downloads."""
+    page.goto(f"https://www.facebook.com/groups/{gid}/media/albums", wait_until="domcontentloaded")
+    time.sleep(4)
+    raw = scroll_collect(page, JS_ALBUMS)
+    albums, seen_ids = [], set()
+    for url, label, count in raw:
+        aid = album_id(url)
+        if aid not in seen_ids:
+            seen_ids.add(aid)
+            albums.append((aid, label, count, url))
+    total = 0
+    lines = []
+    for n, (aid, label, count, url) in enumerate(albums, 1):
+        m = re.search(r"\d[\d\s\u202f\u00a0.,]*", count or "")
+        if m:
+            total += int(re.sub(r"\D", "", m.group(0)) or 0)
+        lines.append(f"{n:3d}. {label or '(no name)'} | {count or '?'} | {url}")
+    print(f"\n=== Group {gid}: {len(albums)} albums, ~{total} photos in total ===")
+    print("\n".join(lines))
+    OUT_DIR.mkdir(exist_ok=True)
+    (OUT_DIR / f"_albums_{gid}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"(saved to {OUT_DIR / f'_albums_{gid}.txt'})")
+    return albums
+
+
 def main():
     global WALK, DATE_OVERRIDE, DUMP_HTML
     ap = argparse.ArgumentParser()
     ap.add_argument("--album", help="Process a single album URL (skips the group crawl)")
     ap.add_argument("--limit", type=int, help="Only the first N photos of the album")
+    ap.add_argument("--list-albums", action="store_true",
+                    help="Dry run: only list the albums of the group(s), download nothing")
+    ap.add_argument("--group", help="Only this group ID (instead of GROUP_IDS)")
     ap.add_argument("--walk", action="store_true", help="Use the slower viewer-stepping method")
     ap.add_argument("--date", help="Force the date, e.g. 2025-05-24 or '2025-05-24 18:30'")
     ap.add_argument("--dump-html", action="store_true", help="Save album/photo HTML for debugging")
@@ -496,14 +527,21 @@ def main():
             print("\nSingle album done.")
             return
 
-        for gid in GROUP_IDS:
+        groups = [args.group] if args.group else GROUP_IDS
+        if args.list_albums:
+            for gid in groups:
+                list_albums(page, gid)
+            ctx.close()
+            return
+
+        for gid in groups:
             print(f"\n=== Group {gid} ===")
             page.goto(f"https://www.facebook.com/groups/{gid}/media/albums",
                       wait_until="domcontentloaded")
             time.sleep(4)
             albums = scroll_collect(page, JS_ALBUMS)
             print(f"Found {len(albums)} albums")
-            for url, label in albums:
+            for url, label, *_ in albums:
                 try:
                     process_album(page, gid, url, label or None)
                 except Exception as e:
