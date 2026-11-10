@@ -1,5 +1,8 @@
 # Facebook group album downloader
 
+> [!WARNING]
+> This project is vibcoded with Sonet 5.5
+
 Downloads the full-resolution photos of every album in one or more **private Facebook groups you belong to**, using your own logged-in browser session. It is built for large archives (roughly 200 albums / 30,000 photos per group) and can be stopped and restarted at any time without redoing work.
 
 What you get:
@@ -8,8 +11,6 @@ What you get:
 - photos named `<folder name> 001.jpg`, `<folder name> 002.jpg`, ...
 - the album's Facebook upload date written to each file's modified time and, for JPEGs, to the EXIF date fields
 - a resumable, cached run: finished albums are never visited again
-
-> The examples use the script name `declic_fb.py`. If your copy is called `fb_group_albums.py`, use that name instead.
 
 ---
 
