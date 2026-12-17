@@ -30,19 +30,29 @@ Usage:
     python fb_group_albums.py --album URL --force     # re-check an album marked complete
     python fb_group_albums.py --album URL --date 2025-05-24   # force the date
     python fb_group_albums.py --album URL --dump-html          # debug date detection
+    python fb_group_albums.py --no-sleep-lock         # don't keep the computer awake
+    python fb_group_albums.py --log-file run.log      # log somewhere else than photos/_logs/
 
 First run: log in to Facebook in the browser window, then press Enter.
 The session is saved in ./fb_profile.
+
+Every run keeps the computer awake (sleep lock) and writes a timestamped log to
+photos/_logs/run_<date>_<time>.log  (follow it live with:  tail -f photos/_logs/*.log).
 """
 
 import argparse
 import datetime as dt
 import json
 import os
+import platform
 import random
 import re
+import shutil
+import signal
+import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -57,8 +67,9 @@ except ImportError:
 # ------------------------------------------------------------------ config
 GROUP_IDS = [
     "459605726821281",
-    # "SECOND_GROUP_ID",
-    # "THIRD_GROUP_ID",
+    "2537173629974633",
+    "1356838289932799",
+     
 ]
 OUT_DIR = Path("photos")
 PROFILE_DIR = Path("fb_profile")
@@ -132,6 +143,182 @@ def atomic_write(path, text):
 def check_blocked(page):
     if re.search(r"facebook\.com/(login|checkpoint|recover)", page.url):
         raise Blocked(f"Facebook sent the browser to {page.url}")
+
+
+# ------------------------------------------------------------ logging
+_LOG = None
+_ORIG_STREAMS = None
+
+
+class _LogFile:
+    def __init__(self, path):
+        self.f = open(path, "a", encoding="utf-8", buffering=1)   # line-buffered: tail -f works
+
+    def emit(self, line, tag=""):
+        ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.f.write(f"{ts} {tag}{line}\n")
+
+    def close(self):
+        try:
+            self.f.close()
+        except Exception:
+            pass
+
+
+class _Tee:
+    """Console output stays exactly as it was; every finished line is also written to the
+    log file with a timestamp. '\\r' progress lines ("scrolling... 40 items") are left out."""
+
+    def __init__(self, stream, logfile, tag=""):
+        self.stream, self.logfile, self.tag, self.buf = stream, logfile, tag, ""
+
+    def write(self, s):
+        self.stream.write(s)
+        for tok in re.split(r"(\r|\n)", s):
+            if tok == "\n":
+                if self.buf.strip():
+                    self.logfile.emit(self.buf.rstrip(), self.tag)
+                self.buf = ""
+            elif tok == "\r":
+                self.buf = ""
+            else:
+                self.buf += tok
+        return len(s)
+
+    def flush(self):
+        self.stream.flush()
+
+    def __getattr__(self, name):          # isatty(), encoding, fileno()...
+        return getattr(self.stream, name)
+
+
+def log_only(text):
+    """Write to the log file only (e.g. tracebacks that would clutter the console)."""
+    if _LOG:
+        for line in str(text).splitlines():
+            _LOG.emit(line)
+
+
+def setup_logging(path=None):
+    global _LOG, _ORIG_STREAMS
+    p = Path(path) if path else OUT_DIR / "_logs" / f"run_{dt.datetime.now():%Y%m%d_%H%M%S}.log"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    _LOG = _LogFile(p)
+    _ORIG_STREAMS = (sys.stdout, sys.stderr)
+    sys.stdout = _Tee(sys.stdout, _LOG)
+    sys.stderr = _Tee(sys.stderr, _LOG, "ERR ")
+    _LOG.emit(f"=== run started | python {platform.python_version()} | {platform.platform()} ===")
+    _LOG.emit("command: " + " ".join(sys.argv))
+    print(f"Logging to {p}")
+    return p
+
+
+def teardown_logging():
+    global _LOG, _ORIG_STREAMS
+    if _ORIG_STREAMS:
+        sys.stdout, sys.stderr = _ORIG_STREAMS
+        _ORIG_STREAMS = None
+    if _LOG:
+        _LOG.close()
+        _LOG = None
+
+
+# ------------------------------------------------------------ sleep lock
+class SleepLock:
+    """Keeps the computer awake while the script runs.
+
+    Linux:   systemd-inhibit (logind: sleep + idle) and, if present, gnome-session-inhibit
+             (GNOME idle/suspend). Each runs `tail --pid=<this script>`, so the lock exists
+             exactly as long as this script does - even if the script is killed.
+    macOS:   caffeinate -i -s -w <pid>
+    Windows: SetThreadExecutionState
+    """
+
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.procs = []
+        self.names = []
+        self.win = False
+
+    def __enter__(self):
+        if self.enabled:
+            self.acquire()
+        else:
+            print("Sleep lock disabled (--no-sleep-lock)")
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+    def _hold(self, name, argv):
+        try:
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.PIPE, start_new_session=True)
+        except OSError as e:
+            print(f"  sleep lock via {name} failed: {e}")
+            return False
+        time.sleep(0.7)                       # a refused lock exits immediately
+        if p.poll() is not None:
+            err = p.stderr.read().decode(errors="replace").strip()
+            print(f"  sleep lock via {name} failed: {err or 'exited immediately'}")
+            return False
+        self.procs.append(p)
+        self.names.append(name)
+        return True
+
+    def acquire(self):
+        pid = os.getpid()
+        if sys.platform.startswith("linux") and shutil.which("tail"):
+            hold = ["tail", f"--pid={pid}", "-f", "/dev/null"]
+            why = "Downloading Facebook albums"
+            if shutil.which("systemd-inhibit"):
+                self._hold("systemd-inhibit", ["systemd-inhibit", "--what=sleep:idle",
+                                               "--who=fb_group_albums", f"--why={why}",
+                                               "--mode=block"] + hold)
+            if shutil.which("gnome-session-inhibit"):
+                self._hold("gnome-session-inhibit", ["gnome-session-inhibit", "--inhibit",
+                                                     "suspend:idle", "--reason", why] + hold)
+        elif sys.platform == "darwin" and shutil.which("caffeinate"):
+            self._hold("caffeinate", ["caffeinate", "-i", "-s", "-w", str(pid)])
+        elif sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x1 | 0x2)
+                self.win = True
+                self.names.append("SetThreadExecutionState")
+            except Exception as e:
+                print(f"  sleep lock via SetThreadExecutionState failed: {e}")
+        if self.names:
+            hint = "  (check: systemd-inhibit --list)" if sys.platform.startswith("linux") else ""
+            print(f"Sleep lock active via {', '.join(self.names)}{hint}")
+        else:
+            print("WARNING: could not acquire a sleep lock - the computer may suspend during a "
+                  "long run. (Over SSH this is normal; run inside tmux and disable suspend, "
+                  "or start the script with: systemd-inhibit --what=sleep:idle python3 ...)")
+
+    def release(self):
+        for p in self.procs:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except Exception:
+                pass
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                pass
+            try:
+                p.stderr.close()
+            except Exception:
+                pass
+        self.procs = []
+        if self.win:
+            try:
+                import ctypes
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+            except Exception:
+                pass
+            self.win = False
 
 
 # ------------------------------------------------------------ scrolling
@@ -610,6 +797,8 @@ def process_album(page, gid, url, label=None, expected=None, index=None, limit=N
             fail += 1
             _consec_fail += 1
             print(f"    {i}: {pid} FAILED: {err}")
+            if err:
+                log_only("".join(traceback.format_exception(type(err), err, err.__traceback__)))
             if _consec_fail >= MAX_CONSEC_FAIL:
                 raise Blocked(f"{MAX_CONSEC_FAIL} photos failed in a row (last error: {err})")
         pause()
@@ -677,6 +866,7 @@ def run_group(page, gid, args):
             except Exception as e:
                 status = "failed"
                 print(f"  ALBUM FAILED: {e}")
+                log_only(traceback.format_exc())
             if status != "done":
                 failed.append(a["label"] or a["aid"])
             write_albums(gid, albums, index)
@@ -711,6 +901,9 @@ def main():
                     help="Ignore 'complete' flags and cached photo lists (re-check albums)")
     ap.add_argument("--date", help="Force the date, e.g. 2025-05-24 or '2025-05-24 18:30'")
     ap.add_argument("--dump-html", action="store_true", help="Save album/photo HTML for debugging")
+    ap.add_argument("--log-file", help="Log file path (default: photos/_logs/run_<date>_<time>.log)")
+    ap.add_argument("--no-sleep-lock", action="store_true",
+                    help="Don't keep the computer awake while running")
     args = ap.parse_args()
     DUMP_HTML = args.dump_html
     if args.date:
@@ -721,12 +914,14 @@ def main():
     if args.status:
         print_status(groups)
         return
+    OUT_DIR.mkdir(exist_ok=True)
+    setup_logging(args.log_file)
     if not piexif:
         print("NOTE: piexif not installed -> only file dates will be set (pip install piexif)")
 
-    OUT_DIR.mkdir(exist_ok=True)
     code = 0
-    with sync_playwright() as p:
+    t_start = time.time()
+    with SleepLock(enabled=not args.no_sleep_lock), sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(
             str(PROFILE_DIR), headless=HEADLESS, viewport={"width": 1400, "height": 1000}
         )
@@ -756,6 +951,9 @@ def main():
             code = 130
         finally:
             ctx.close()
+    log_only(f"=== run finished | exit code {code} | {STATS['photos']} photos downloaded | "
+             f"{(time.time() - t_start) / 60:.1f} min ===")
+    teardown_logging()
     sys.exit(code)
 
 

@@ -11,6 +11,10 @@ What you get:
 - photos named `<folder name> 001.jpg`, `<folder name> 002.jpg`, ...
 - the album's Facebook upload date written to each file's modified time and, for JPEGs, to the EXIF date fields
 - a resumable, cached run: finished albums are never visited again
+- a sleep lock that keeps the computer awake for the whole run
+- a timestamped log file of every run
+
+> The examples use the script name `declic_fb.py`. If your copy is called `fb_group_albums.py`, use that name instead.
 
 ---
 
@@ -52,7 +56,7 @@ sudo "$(which playwright)" install-deps chromium
 Edit the constants at the top of the script.
 
 | Setting | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `GROUP_IDS` | one ID | Group IDs to process. The ID is the number in `facebook.com/groups/<ID>/...`. |
 | `OUT_DIR` | `photos` | Where everything is saved. |
 | `PROFILE_DIR` | `fb_profile` | Browser profile that keeps your login between runs. |
@@ -102,7 +106,7 @@ python3 declic_fb.py --status
 ## Command reference
 
 | Command | What it does |
-|---|---|
+| --- | --- |
 | `python3 declic_fb.py` | Download all groups in `GROUP_IDS`. Completed albums are skipped. |
 | `--group ID` | Only this group instead of `GROUP_IDS`. |
 | `--status` | Progress report from local files. No browser. |
@@ -113,12 +117,14 @@ python3 declic_fb.py --status
 | `--force` | Ignore "complete" flags and cached photo lists; re-check the album(s). Photos already on disk are not downloaded again. |
 | `--date YYYY-MM-DD` | Force the album date (also accepts `"YYYY-MM-DD HH:MM"`). |
 | `--dump-html` | Save the album and photo page HTML to `photos/_debug/`, for diagnosing date detection. |
+| `--log-file PATH` | Write the log to `PATH` instead of `photos/_logs/run_<date>_<time>.log`. |
+| `--no-sleep-lock` | Don't keep the computer awake while running. |
 
 ---
 
 ## Output layout
 
-```
+```text
 photos/
   _albums_<group_id>.txt                       album list, status, and cache
   <group_id>/
@@ -127,10 +133,12 @@ photos/
       24-05-23 Emoty_S ~ Simon x Antoine 002.jpg
       _manifest.json                           progress for this album
   single/                                      albums downloaded with --album
+  _logs/
+    run_20261110_203259.log                    one log per run
 fb_profile/                                    saved browser login
 ```
 
-Characters that filesystems don't allow (such as `:` and `/`) are replaced with `_`. If two different albums would get the same folder name, the second one gets ` (2)` appended.
+Characters that filesystems don't allow (such as `:` and `/`) are replaced with `_`. If two different albums would get the same folder name, the second one gets `(2)` appended.
 
 ---
 
@@ -149,10 +157,50 @@ The design goal is that **nothing is ever done twice**.
 To redo something:
 
 | Goal | How |
-|---|---|
+| --- | --- |
 | Re-check one album | `--album URL --force` |
 | Fully redo one album | delete its folder (the manifest goes with it) |
 | Rediscover all albums | `--refresh-albums`, or delete `_albums_<group>.txt` |
+
+---
+
+## Sleep lock
+
+A multi-day download is pointless if the computer suspends overnight, so every run takes a sleep lock and releases it when the script ends. The lock is tied to the script's process, so it also disappears by itself if the script is killed or crashes.
+
+| Platform | How |
+| --- | --- |
+| Linux | `systemd-inhibit` (blocks sleep and idle through logind) and, when available, `gnome-session-inhibit` (GNOME's own idle and suspend handling). Both are started when the script starts. |
+| macOS | `caffeinate -i -s` |
+| Windows | `SetThreadExecutionState` |
+
+The log and console say which method is active. On Linux you can verify it while the script runs:
+
+```bash
+systemd-inhibit --list
+```
+
+You should see an entry whose "why" is "Downloading Facebook albums". The idle part also stops the screen from blanking and locking from inactivity, which matters because a hidden or locked browser window can be throttled by Chromium. If you lock the screen yourself, that is not prevented.
+
+If the lock cannot be acquired (for example over SSH, where the system refuses it), the script prints a warning and carries on without it. In that case run it inside `tmux` and disable suspend, or start it under your own inhibitor:
+
+```bash
+systemd-inhibit --what=sleep:idle python3 declic_fb.py
+```
+
+Use `--no-sleep-lock` to turn the feature off.
+
+---
+
+## Logs
+
+Everything printed to the console is also written to a log file, one file per run, in `photos/_logs/`. Each line has a timestamp, and error output is tagged `ERR`. Follow a running download from a second terminal with:
+
+```bash
+tail -f photos/_logs/*.log
+```
+
+The log additionally contains what would clutter the console: the full Python traceback of every failed photo or album, plus a header (command line, Python and OS versions) and a footer (exit code, photos downloaded, run time). The live "scrolling... N items" counter is console-only. The log is line-buffered, so it is complete even if the script is killed. When reporting a problem, the relevant log file is the most useful thing to send.
 
 ---
 
@@ -160,7 +208,7 @@ To redo something:
 
 Facebook does not show a clean "album upload date" element, so the script reads the timestamps embedded in the page data of the album page and of its first photo's viewer page, and uses the **earliest** one. The candidates it found are printed so you can check them:
 
-```
+```text
 date candidates found: 2024-05-23 21:33:20, ...
 -> using album date 2024-05-23 21:33:20  (check against Facebook; override with --date)
 ```
@@ -188,13 +236,14 @@ In a group run, the name comes from the album's tile in the album list. With `--
 ## Troubleshooting
 
 | Symptom | Likely cause and fix |
-|---|---|
+| --- | --- |
 | Album found fewer photos than it has | The grid didn't finish loading. The album stays incomplete and is re-scanned next run. If it persists, watch the browser window during the scroll and tell whoever maintains the script. |
 | `STOPPED: Facebook sent the browser to .../login` or `checkpoint` | You were logged out or Facebook wants a check. Fix it in the browser window and run the command again; everything done so far is kept. |
 | `STOPPED: 6 photos failed in a row` | Facebook is blocking or throttling, or the network is down. Wait, check the browser, and re-run. |
 | Album names show as `(no name)` | The tile had no name text. The name is then taken from the album page when it is downloaded. |
 | `WARNING: unreadable manifest in ...` | A manifest file is damaged (this should be rare thanks to atomic writes). Delete that album's folder to redo it, or fix the JSON by hand. |
 | Wrong or missing dates | See [Dates](#dates). |
+| Computer went to sleep mid-run | Check the "Sleep lock active" line near the top of the log. If it says the lock could not be acquired, see [Sleep lock](#sleep-lock). Re-running continues where it stopped. |
 | Very slow | Expected: each photo needs a page load plus a polite delay, roughly 5 seconds per photo. 30,000 photos is on the order of 40 hours. The script prints an ETA after the first 20 photos. |
 
 ---
